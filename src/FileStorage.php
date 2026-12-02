@@ -23,6 +23,7 @@ use Pantono\Logger\Logger;
 use Psr\Container\ContainerInterface;
 use Pantono\Storage\Factory\FileSystemFactory;
 use Pantono\Storage\Exception\NoFileServiceAvailable;
+use Pantono\Storage\Model\UploadRules;
 
 class FileStorage
 {
@@ -47,58 +48,71 @@ class FileStorage
         $this->container = $container;
     }
 
-    public function uploadFileFromRequest(UploadedFile $uploadedFile, string $visibility = Visibility::PRIVATE, ?StoredFileService $service = null): StoredFile
+    public function uploadFileFromRequest(
+        UploadedFile $uploadedFile,
+        string $visibility = Visibility::PRIVATE,
+        ?StoredFileService $service = null,
+        ?UploadRules $rules = null,
+        ?string $prefix = null
+    ): StoredFile
     {
         if ($uploadedFile->getError()) {
             throw new FileUploadError($uploadedFile->getErrorMessage());
         }
-        $remoteFilename = $uploadedFile->getClientOriginalName();
-        $fileSystem = $this->getFilesystemForService($service);
-        $fileSystem->write($remoteFilename, $uploadedFile->getContent(), [
+        return $this->storeUpload($uploadedFile->getClientOriginalName(), $uploadedFile->getContent(), [
             'params' => [
                 'ACL' => $visibility
             ]
-        ]);
-        $uri = $fileSystem->publicUrl($remoteFilename);
-        $file = new StoredFile();
-        $file->setOriginalFilename($uploadedFile->getClientOriginalName());
-        $file->setDateUploaded(new \DateTimeImmutable());
-        $file->setFilename($remoteFilename);
-        $file->setBucket('');
-        $file->setStorageService($service ?? $this->getDefaultStorageService());
-        $file->setFilesize(mb_strlen($uploadedFile->getContent()));
-        $file->setFileData($uploadedFile->getContent());
-        $file->setUri($uri);
-        $mime = MimeTypeHelper::guessMimeType($uploadedFile->getClientOriginalName(), $uploadedFile->getContent());
-        if ($mime) {
-            $file->setMimeType($mime);
-        }
-        $this->saveFile($file);
-        return $file;
+        ], $service, $rules, $prefix);
     }
 
+    /**
+     * The uniqueSuffix argument is retained for compatibility; storage keys are always generated.
+     * Supply a validated prefix separately instead of including folders in the filename.
+     */
     public function uploadFile(
         string             $filename,
         string             $fileData,
         bool               $uniqueSuffix = true,
         string             $visibility = Visibility::PRIVATE,
         array              $additionalConfig = [],
-        ?StoredFileService $service = null
+        ?StoredFileService $service = null,
+        ?UploadRules       $rules = null,
+        ?string            $prefix = null
     ): StoredFile
     {
-
-        $remoteFilename = $filename;
-        if ($uniqueSuffix) {
-            $info = pathinfo($filename);
-            if ($info['dirname'] && $info['dirname'] !== '.') {
-                $remoteFilename = $info['dirname'] . DIRECTORY_SEPARATOR . $info['filename'] . '-' . uniqid() . '.' . $info['extension'];
-            } else {
-                $remoteFilename = $info['filename'] . '-' . uniqid() . '.' . $info['extension'];
-            }
-        }
         $additionalConfig['params']['visibility'] = $visibility;
+        return $this->storeUpload($filename, $fileData, $additionalConfig, $service, $rules, $prefix);
+    }
+
+    private function storeUpload(string $filename, string $fileData, array $config, ?StoredFileService $service, ?UploadRules $rules, ?string $prefix): StoredFile
+    {
+        if ($prefix !== null && !preg_match('~\A[a-z0-9_-]+(?:/[a-z0-9_-]+)*\z~D', $prefix)) {
+            throw new FileUploadError('Invalid storage prefix');
+        }
+        $size = strlen($fileData);
+        if ($rules?->maxBytes !== null && $size > $rules->maxBytes) {
+            throw new FileUploadError('File exceeds the maximum upload size');
+        }
+        $mime = MimeTypeHelper::detectMimeType($fileData);
+        if ($rules?->allowedMimeTypes !== null && ($mime === null || !in_array($mime, $rules->allowedMimeTypes, true))) {
+            throw new FileUploadError('File type is not allowed');
+        }
+
+        $filename = basename(str_replace('\\', '/', preg_replace('/[\x00-\x1f\x7f]/', '', $filename)));
+        $filename = trim($filename);
+        $extension = pathinfo($filename, PATHINFO_EXTENSION);
+        $extension = preg_match('/\A[a-zA-Z0-9]{1,10}\z/D', $extension) ? '.' . strtolower($extension) : '';
+        $filename = substr($filename, 0, 255);
+        while ($filename !== '' && !preg_match('//u', $filename)) {
+            $filename = substr($filename, 0, -1);
+        }
+        $remoteFilename = ($prefix !== null ? $prefix . '/' : '') . bin2hex(random_bytes(16)) . $extension;
         $fileSystem = $this->getFilesystemForService($service);
-        $fileSystem->write($remoteFilename, $fileData, $additionalConfig);
+        if ($fileSystem->fileExists($remoteFilename)) {
+            throw new FileUploadError('A file with the generated storage key already exists');
+        }
+        $fileSystem->write($remoteFilename, $fileData, $config);
         $uri = $fileSystem->publicUrl($remoteFilename);
         $file = new StoredFile();
         $file->setOriginalFilename($filename);
@@ -106,10 +120,9 @@ class FileStorage
         $file->setFilename($remoteFilename);
         $file->setBucket('');
         $file->setStorageService($service ?? $this->getDefaultStorageService());
-        $file->setFilesize(mb_strlen($fileData));
+        $file->setFilesize($size);
         $file->setFileData($fileData);
         $file->setUri($uri);
-        $mime = MimeTypeHelper::guessMimeType($filename, $fileData);
         if ($mime) {
             $file->setMimeType($mime);
         }
